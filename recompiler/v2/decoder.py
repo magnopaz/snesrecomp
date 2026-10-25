@@ -906,6 +906,11 @@ def _labeled_successors(insn: Insn, key: DecodeKey, bank: int,
 
     mnem = insn.mnem
 
+    if mnem == 'BRK' and getattr(insn, 'brk_rti', False):
+        # brk_rti: the interrupt round trip returns past the signature byte
+        # with P restored, so the widths and the PHP stack are unchanged.
+        return [(DecodeKey(addr24(bank, next_pc), key.m, key.x, key.p_stack), 'fall')]
+
     if mnem in _TERMINATORS:
         return []
 
@@ -1899,8 +1904,10 @@ def decode_function(rom: bytes, bank: int, start: int,
                      inline_arg_map: Optional[Dict[int, int]] = None,
                      terminal_jsr_sites: Optional[set] = None,
                      noreturn_jsr_sites: Optional[set] = None,
+                     brk_rti_sites: Optional[set] = None,
                      stop_on_unknown_callee_exit: bool = False,
                      hle_entry_pcs: Optional[set] = None,
+                     live_operand_sites: Optional[set] = None,
                     ) -> "FunctionDecodeGraph":
     """Public cached wrapper around `_decode_function_uncached`.
 
@@ -1925,8 +1932,10 @@ def decode_function(rom: bytes, bank: int, start: int,
             inline_arg_map=inline_arg_map,
             terminal_jsr_sites=terminal_jsr_sites,
             noreturn_jsr_sites=noreturn_jsr_sites,
+            brk_rti_sites=brk_rti_sites,
             stop_on_unknown_callee_exit=stop_on_unknown_callee_exit,
             hle_entry_pcs=hle_entry_pcs,
+            live_operand_sites=live_operand_sites,
         )
 
     cache_key = (
@@ -1942,8 +1951,10 @@ def decode_function(rom: bytes, bank: int, start: int,
         _identity(inline_arg_map),
         _identity(terminal_jsr_sites),
         _identity(noreturn_jsr_sites),
+        _identity(brk_rti_sites),
         bool(stop_on_unknown_callee_exit),
         frozenset(pc & 0xFFFF for pc in (hle_entry_pcs or ())),
+        frozenset(pc & 0xFFFFFF for pc in (live_operand_sites or ())),
     )
     cached = _DECODE_CACHE.get(cache_key)
     if cached is not None:
@@ -1967,8 +1978,10 @@ def decode_function(rom: bytes, bank: int, start: int,
         inline_arg_map=inline_arg_map,
         terminal_jsr_sites=terminal_jsr_sites,
         noreturn_jsr_sites=noreturn_jsr_sites,
+        brk_rti_sites=brk_rti_sites,
         stop_on_unknown_callee_exit=stop_on_unknown_callee_exit,
         hle_entry_pcs=hle_entry_pcs,
+        live_operand_sites=live_operand_sites,
     )
     _DECODE_CACHE[cache_key] = graph
     return graph
@@ -1989,8 +2002,10 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
                      inline_arg_map: Optional[Dict[int, int]] = None,
                      terminal_jsr_sites: Optional[set] = None,
                      noreturn_jsr_sites: Optional[set] = None,
+                     brk_rti_sites: Optional[set] = None,
                      stop_on_unknown_callee_exit: bool = False,
                      hle_entry_pcs: Optional[set] = None,
+                     live_operand_sites: Optional[set] = None,
                     ) -> FunctionDecodeGraph:
     """Decode a function starting at (bank, start) with entry (m, x) state.
 
@@ -2130,9 +2145,13 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
         # own start, so back-edges to entry are unaffected. The PHB/
         # PLB-balanced cross-fn-jump case is unaffected — those targets
         # aren't in `sibling_entry_pcs`.
+        # Not while this path holds a PHP the sibling will PLP (Super
+        # Metroid QueueSfxN_MaxK -> QueueSfxN_Internal): split there, the
+        # sibling pops a P it never pushed. Mirrors the native decoder.
         if (sibling_entry_pcs is not None
                 and edge_kind == 'jump'
                 and not getattr(graph, 'has_internal_stack_dispatch', False)
+                and not key.p_stack
                 and pc in sibling_entry_pcs):
             boundary = ((bank << 16) | (pred_pc & 0xFFFF), key)
             if boundary not in graph.boundary_exits:
@@ -2159,8 +2178,29 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
                 f"${bank:02X}:{pc:04X} entry_mx=({key.m},{key.x})"
             )
 
+        # A conditional branch arm entering authority data at a BRK byte
+        # executes it as a software interrupt (the `BPL +; db $00; +:`
+        # assertion trap). BRK is a terminator; like a cfg data region reached
+        # by control flow it is executed exactly in the interpreter. A call
+        # continuation landing on data is the callee's inline arguments, not
+        # a reachable BRK, and stays a conflict. Mirrors the native decoder.
+        authority_data = _AUTHORITY_DATA.get(bank, b'')
+        pred_is_cond_branch = False
+        if pred_pc >= 0:
+            try:
+                pred_offset = lorom_offset(bank, pred_pc & 0xFFFF)
+            except AssertionError:
+                pred_offset = None
+            pred_is_cond_branch = (pred_offset is not None and pred_offset < len(rom)
+                                   and rom[pred_offset] in (0x10, 0x30, 0x50, 0x70,
+                                                            0x90, 0xB0, 0xD0, 0xF0))
+        authority_data_trap = (pred_is_cond_branch and insn.mnem == 'BRK'
+                               and pc < len(authority_data)
+                               and bool(authority_data[pc]))
         expected = _INSTRUCTION_AUTHORITY.get(key.pc)
-        if (any(_AUTHORITY_DATA.get(bank, b'')[pc:pc+insn.length])
+        if authority_data_trap:
+            graph.data_region_exec_pcs.add(key.pc & 0xFFFFFF)
+        elif (any(authority_data[pc:pc+insn.length])
                 or (expected is not None and
              (len(expected) != insn.length or rom[offset:offset + insn.length] != expected))
                 or any(_INSTRUCTION_AUTHORITY.get(key.pc + n)
@@ -2194,6 +2234,10 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
                     f"JSR at ${insn.addr & 0xFFFFFF:06X} cannot be both "
                     "terminal_jsr and noreturn_jsr")
             insn.noreturn_jsr = True
+        if brk_rti_sites and (insn.addr & 0xFFFFFF) in brk_rti_sites:
+            from v2.brk_rti import check_brk_rti_site
+            check_brk_rti_site(rom, insn.addr)
+            insn.brk_rti = True
 
         # JSL/JML dispatch-table detection: if the call target is a
         # registered dispatch helper, decode the bytes immediately
@@ -2530,14 +2574,38 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
                                 rom, bank, pc, (pc + insn.length) & 0xFFFF)
                         nxt &= 0xFFFF
                         insn.dispatch_return_pc = nxt
-                        nxt_key = DecodeKey(addr24(bank, nxt), site_m, site_x, ())
-                        succ = [nxt_key]
+                        return_modes = set()
+                        missing_targets = []
+                        for entry in entries:
+                            if not entry:
+                                continue
+                            target = (entry & 0xFFFFFF
+                                      if insn.dispatch_kind == 'long'
+                                      else addr24(bank, entry & 0xFFFF))
+                            modes = _lookup_exit_mx_mode_set(
+                                callee_exit_mx, callee_exit_mx_modes,
+                                target, site_m, site_x)
+                            if modes is None:
+                                missing_targets.append(target)
+                            else:
+                                return_modes.update(modes)
+                        if missing_targets and stop_on_unknown_callee_exit:
+                            for target in missing_targets:
+                                item = (insn.addr & 0xFFFFFF, target, site_m, site_x)
+                                if item not in graph.unknown_callee_exit_sites:
+                                    graph.unknown_callee_exit_sites.append(item)
+                            succ = []
+                        else:
+                            if missing_targets or not return_modes:
+                                return_modes.add((site_m, site_x))
+                            succ = [DecodeKey(addr24(bank, nxt), m, x, key.p_stack)
+                                    for m, x in sorted(return_modes)]
                         # Candidate handlers are cross-function call demands,
                         # not CFG successors of the enclosing caller. Decode
                         # only the PEA-selected continuation here; otherwise
                         # every explicit pointer target is inlined and also
                         # mis-recorded as a boundary tail exit.
-                        decode_succs = [(nxt_key, 'fall')]
+                        decode_succs = [(next_key, 'fall') for next_key in succ]
                     graph.insns[key] = DecodedInsn(key=key, insn=insn,
                                                    successors=succ)
                     for s, sk in decode_succs:
@@ -2584,7 +2652,7 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
                     site_x = insn.x_flag & 1
                     nxt = _pea_ptrcall_return_pc(
                         rom, bank, pc, (pc + insn.length) & 0xFFFF)
-                    nxt_key = DecodeKey(addr24(bank, nxt), site_m, site_x, ())
+                    nxt_key = DecodeKey(addr24(bank, nxt), site_m, site_x, key.p_stack)
                     insn.dispatch_pushed_call = True
                     insn.dispatch_pushed_call_frame_size = pushed_call_size
                     insn.dispatch_consumed_stack_bytes = pushed_call_size
@@ -2945,7 +3013,7 @@ def _decode_function_uncached(rom: bytes, bank: int, start: int,
     # Constant-Z branch fold + reachability prune. Runs once after the
     # worklist drains so predecessor counts are stable. See
     # `_apply_constant_z_fold` for the narrow scope.
-    _apply_constant_z_fold(graph)
+    _apply_constant_z_fold(graph, live_operand_sites)
 
     return graph
 
@@ -3551,7 +3619,8 @@ def analyze_function_exit_mx(graph: 'FunctionDecodeGraph',
     return (exit_m, exit_x)
 
 
-def _apply_constant_z_fold(graph: FunctionDecodeGraph) -> None:
+def _apply_constant_z_fold(graph: FunctionDecodeGraph,
+                           live_operand_sites: Optional[set] = None) -> None:
     """Decoder post-pass: rewrite BEQ/BNE successors to a single live
     edge when the same-block predecessor is an immediate LDA/LDX/LDY
     that makes Z statically known.
@@ -3610,6 +3679,11 @@ def _apply_constant_z_fold(graph: FunctionDecodeGraph) -> None:
         if pred_insn.mnem not in ('LDA', 'LDX', 'LDY'):
             continue
         if pred_insn.mode != IMM:
+            continue
+        # A `live_operand` immediate is read from the ROM image at run time,
+        # so the bytes decoded here say nothing about Z when the branch runs.
+        if (live_operand_sites
+                and (pred_insn.addr & 0xFFFFFF) in live_operand_sites):
             continue
         if len(pred_di.successors) != 1 or pred_di.successors[0] != k:
             continue

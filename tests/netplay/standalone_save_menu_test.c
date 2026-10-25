@@ -47,6 +47,11 @@ bool RtlLoadSnapshot(const char *path)
 void snes_osd_push_slot_saved(int slot) { (void)slot; saved_toast++; }
 void snes_osd_push_slot_loaded(int slot) { (void)slot; loaded_toast++; }
 void snes_osd_push_slot_empty(int slot) { (void)slot; }
+void snes_osd_push(const char *message, int duration_ms)
+{
+    (void)message; (void)duration_ms;
+    check(0, "numbered slots use their dedicated toast");
+}
 
 int main(void)
 {
@@ -60,6 +65,9 @@ int main(void)
     cfg.enabled = 1;
     check(snes_netplay_start(&cfg) < 0, "offline facade cannot start a session");
     check(!snes_netplay_active(), "netplay remains inactive");
+    snes_netplay_note_slow_operation("offline_snapshot", 2000);
+    snes_netplay_log_peer_disconnect(1500);
+    check(!snes_netplay_active(), "diagnostic helpers are offline no-ops");
     check(!snes_netplay_is_host() && !snes_netplay_menu_ready(), "offline status");
     check(!snes_netplay_menu_open() && !snes_netplay_menu_load(0), "offline menu facade");
 
