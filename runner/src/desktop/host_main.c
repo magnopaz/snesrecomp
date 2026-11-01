@@ -1523,7 +1523,10 @@ static void RecTick(uint32 inputs) {
   if (s_rec_log)
     fprintf(s_rec_log, "{\"frame\":%d,\"gframe\":%d,\"inputs\":%u}\n",
             s_rec_seq, (int)snes_frame_counter, inputs);
-  if (g_frozen_w > 0 && g_frozen_h > 0) {
+  static int input_only = -1;
+  if (input_only < 0)
+    input_only = getenv("SNESREC_INPUT_ONLY") ? 1 : 0;
+  if (!input_only && g_frozen_w > 0 && g_frozen_h > 0) {
     char path[700];
     snprintf(path, sizeof(path), "%s/frames/frame_%06d.bmp", s_rec_dir,
              s_rec_seq);
