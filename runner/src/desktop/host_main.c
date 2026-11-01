@@ -17,6 +17,7 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <assert.h>
+#include <errno.h>
 #include <signal.h>
 
 #include "debug_server.h"
