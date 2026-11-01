@@ -300,6 +300,9 @@ struct Ppu {
   // Clamp keeps a layer in the authentic 256 columns. Mirror/repeat render
   // the authentic scanline in isolation and use it to fill the side margins.
   uint8_t wsLayerClamp, wsLayerMirror, wsLayerRepeat;
+  // Optional exclusive right edge in logical screen coordinates. Zero disables
+  // the clip; unlike wsLayerClamp this can retain a valid right-margin prefix.
+  int16_t wsLayerRightEdge[4];
   // Optional scanline bands: clamp or cyclically repeat only [y0,y1).
   uint8_t wsClampY0[4], wsClampY1[4];
   uint8_t wsRepeatY0[4], wsRepeatY1[4];
@@ -889,6 +892,11 @@ const uint8_t *PpuGetMode2Bg1Palette(const Ppu *ppu);
 // Per-layer widescreen clamp: bit L keeps BG(L+1) in the authentic 256
 // columns while other layers extend into the margins. Re-apply per frame.
 void PpuSetWidescreenLayerClamp(Ppu *ppu, uint8_t mask);
+
+// Clip BG(layer+1) at an exclusive logical screen-x edge while leaving lower
+// layers visible beyond it. This preserves a valid right-margin prefix, unlike
+// the full-layer clamp. Zero disables the clip. Re-apply per frame.
+void PpuSetWidescreenLayerRightEdge(Ppu *ppu, uint8_t layer, int right_edge);
 
 // Extend selected game-authored PPU windows by the current widescreen margins
 // while evaluating the selected layers. Emulated window registers are not

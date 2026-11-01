@@ -282,6 +282,7 @@ static inline void PpuResetLayerPolicies(Ppu *ppu) {
   ppu->wsLayerClamp = 0;
   ppu->wsLayerMirror = 0;
   ppu->wsLayerRepeat = 0;
+  memset(ppu->wsLayerRightEdge, 0, sizeof(ppu->wsLayerRightEdge));
   memset(ppu->wsClampY0, 0, sizeof(ppu->wsClampY0));
   memset(ppu->wsClampY1, 0, sizeof(ppu->wsClampY1));
   memset(ppu->wsRepeatY0, 0, sizeof(ppu->wsRepeatY0));
@@ -461,6 +462,13 @@ const uint8_t *PpuGetMode2Bg1Palette(const Ppu *ppu) {
 
 void PpuSetWidescreenLayerClamp(Ppu *ppu, uint8_t mask) {
   ppu->wsLayerClamp = mask;
+}
+
+void PpuSetWidescreenLayerRightEdge(Ppu *ppu, uint8_t layer, int right_edge) {
+  if (layer < 4) {
+    ppu->wsLayerRightEdge[layer] = (int16_t)IntMin(
+        IntMax(right_edge, 0), kPpuXPixels + kPpuExtraLeftRight);
+  }
 }
 
 void PpuSetWidescreenWindowExpansion(Ppu *ppu, uint8_t layer_mask,
@@ -878,14 +886,21 @@ typedef struct PpuWindows {
   uint8 bits;
 } PpuWindows;
 
+static int PpuWidescreenLayerRight(const Ppu *ppu, uint layer, int y,
+                                   int extra_right) {
+  int right = 256 + PpuWidescreenLayerExtra(ppu, layer, y, extra_right);
+  if (layer < 4 && ppu->wsLayerRightEdge[layer])
+    right = IntMin(right, ppu->wsLayerRightEdge[layer]);
+  return right;
+}
+
 // Per-layer widescreen side margin. BG3 (layer 2) carries the HUD and is
 // clamped to the authentic 256-wide region so a BG3 status bar never tiles into
 // the margins -- EXCEPT on scanlines >= wsBg3WidenY, where the game renders
 // level content on BG3 (e.g. SMW water) that should fill 16:9 like BG1/BG2.
 static void PpuWindows_Clear(PpuWindows *win, Ppu *ppu, uint layer, int y) {
   win->edges[0] = -PpuWidescreenLayerExtra(ppu, layer, y, ppu->extraLeftCur);
-  win->edges[1] = 256 + PpuWidescreenLayerExtra(ppu, layer, y,
-                                                ppu->extraRightCur);
+  win->edges[1] = PpuWidescreenLayerRight(ppu, layer, y, ppu->extraRightCur);
   win->nr = 1;
   win->bits = 0;
 }
@@ -897,8 +912,7 @@ static void PpuWindows_CalcWithExtra(PpuWindows *win, Ppu *ppu, uint layer,
   // Algorithm from Snes9x
   uint32 winflags = GET_WINDOW_FLAGS(ppu, layer);
   uint nr = 1;
-  int window_right = 256 +
-      PpuWidescreenLayerExtra(ppu, layer, y, extra_right);
+  int window_right = PpuWidescreenLayerRight(ppu, layer, y, extra_right);
   win->edges[0] = -PpuWidescreenLayerExtra(ppu, layer, y, extra_left);
   win->edges[1] = window_right;
   uint i, j;
